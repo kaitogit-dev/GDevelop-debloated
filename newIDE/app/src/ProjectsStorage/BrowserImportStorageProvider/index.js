@@ -20,6 +20,8 @@ const getContentType = filePath => {
     mp3: 'audio/mpeg',
     ogg: 'audio/ogg',
     wav: 'audio/wav',
+    aac: 'audio/aac',
+    m4a: 'audio/mp4',
     mp4: 'video/mp4',
     webm: 'video/webm',
     ttf: 'font/ttf',
@@ -67,6 +69,19 @@ const readProject = async file => {
         normalizedPath,
         getContentType(normalizedPath)
       );
+      if (resource.kind === 'audio') {
+        let metadata = {};
+        try {
+          metadata = JSON.parse(resource.metadata || '{}') || {};
+        } catch (error) {
+          metadata = {};
+        }
+        resource.metadata = JSON.stringify({
+          ...metadata,
+          extension: '.' + normalizedPath.split('.').pop().toLowerCase(),
+          mimeType: asset.type,
+        });
+      }
       resource.file = URL.createObjectURL(asset);
     }
 

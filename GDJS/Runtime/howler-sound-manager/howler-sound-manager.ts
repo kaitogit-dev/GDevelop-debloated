@@ -133,6 +133,22 @@ namespace gdjs {
      */
     private _audioResourceName: string;
 
+    private _pendingLoad: (() => void) | null = null;
+    private _pendingUnlock: (() => void) | null = null;
+    private _playAttempt = 0;
+
+    private _cancelPendingPlayback(): void {
+      this._playAttempt++;
+      if (this._pendingLoad) {
+        this._howl.off('load', this._pendingLoad);
+        this._pendingLoad = null;
+      }
+      if (this._pendingUnlock) {
+        this._howl.off('unlock', this._pendingUnlock);
+        this._pendingUnlock = null;
+      }
+    }
+
     constructor(
       howl: Howl,
       volume: float,
@@ -166,12 +182,31 @@ namespace gdjs {
      * @returns The current instance for chaining.
      */
     play(): this {
+      this._cancelPendingPlayback();
+      const attempt = this._playAttempt;
       try {
         if (this.isLoaded()) {
           const newID = this._howl.play(
             this._id === null ? '__default' : this._id
           );
           this._id = newID;
+          if (newID == null) return this;
+          const retryAfterUnlock = (_: number, error?: string) => {
+            if (
+              attempt !== this._playAttempt ||
+              !error ||
+              !/playback was unable to start|notallowed|user interaction/i.test(error)
+            ) return;
+            this._pendingUnlock = () => {
+              this._pendingUnlock = null;
+              if (attempt === this._playAttempt) this.play();
+            };
+            this._howl.once('unlock', this._pendingUnlock);
+          };
+          this._howl.once('playerror', retryAfterUnlock, newID);
+          this._howl.once('play', () => {
+            this._howl.off('playerror', retryAfterUnlock, newID);
+          }, newID);
 
           // Set the howl properties as soon as the sound is played and we have its ID.
           this._howl.volume(this._initialVolume, newID); // this._initialVolume is already clamped between 0 and 1.
@@ -192,7 +227,13 @@ namespace gdjs {
           this._oncePlay.forEach((func) => func(newID));
           this._onPlay = [];
           this._oncePlay = [];
-        } else this._howl.once('load', () => this.play()); // Play only once the howl is fully loaded
+        } else {
+          this._pendingLoad = () => {
+            this._pendingLoad = null;
+            if (attempt === this._playAttempt) this.play();
+          };
+          this._howl.once('load', this._pendingLoad);
+        }
       } catch (error) {
         handleHowlerSoundMethodError(error, 'play');
       }
@@ -204,6 +245,7 @@ namespace gdjs {
      * @returns The current instance for chaining.
      */
     pause(): this {
+      this._cancelPendingPlayback();
       try {
         if (this._id !== null && this.isActualId()) this._howl.pause(this._id!);
       } catch (error) {
@@ -217,6 +259,7 @@ namespace gdjs {
      * @returns The current instance for chaining.
      */
     stop(): this {
+      this._cancelPendingPlayback();
       try {
         if (this._id !== null && this.isActualId()) this._howl.stop(this._id);
       } catch (error) {
@@ -642,8 +685,62 @@ namespace gdjs {
      * @param resource
      * @returns Resource files
      */
-    private _getSoundUrlsFromResource(resource: ResourceData): string[] {
-      return [this._resourceLoader.getFullUrl(resource.file)];
+    private _getSoundSourceOptions(resource: ResourceData): HowlOptions {
+      const url = this._resourceLoader.getFullUrl(resource.file);
+      const options: HowlOptions = { src: [url] };
+
+      let extension = '';
+      let originalPath = '';
+      let mimeType = '';
+      try {
+        const metadata = JSON.parse(resource.metadata || '{}');
+        extension = typeof metadata.extension === 'string' ? metadata.extension : '';
+        originalPath = typeof metadata.localFilePath === 'string' ? metadata.localFilePath : '';
+        mimeType = typeof metadata.mimeType === 'string' ? metadata.mimeType : '';
+      } catch (error) {
+        extension = '';
+        originalPath = '';
+        mimeType = '';
+      }
+
+      const mimeFormats: Record<string, string> = {
+        'audio/mpeg': 'mp3',
+        'audio/mp3': 'mp3',
+        'audio/ogg': 'ogg',
+        'application/ogg': 'ogg',
+        'audio/wav': 'wav',
+        'audio/wave': 'wav',
+        'audio/x-wav': 'wav',
+        'audio/mp4': 'm4a',
+        'audio/x-m4a': 'm4a',
+        'audio/aac': 'aac',
+        'audio/webm': 'webm',
+        'audio/flac': 'flac',
+        'audio/opus': 'opus',
+      };
+      const formatFromName = (name: string): string => {
+        const match = /\.([a-z0-9]+)$/i.exec(name);
+        return match ? match[1].toLowerCase() : '';
+      };
+      const knownFormats = ['mp3', 'mpeg', 'ogg', 'oga', 'wav', 'm4a', 'aac', 'mp4', 'webm', 'flac', 'opus'];
+      if (
+        !url.startsWith('blob:') &&
+        (url.startsWith('data:') ||
+          knownFormats.includes(formatFromName(resource.file.split(/[?#]/)[0])))
+      ) return options;
+      const format = [
+        extension.replace(/^\./, '').toLowerCase(),
+        formatFromName(originalPath),
+        mimeFormats[mimeType.toLowerCase().split(';')[0]],
+        formatFromName(resource.name),
+      ].find(candidate => knownFormats.includes(candidate));
+      if (format) {
+        options.format = [format];
+      } else if (url.startsWith('blob:')) {
+        const supported = knownFormats.find(candidate => Howler.codecs(candidate));
+        if (supported) options.format = [supported];
+      }
+      return options;
     }
 
     /**
@@ -667,12 +764,31 @@ namespace gdjs {
       const url = this._getDefaultSoundUrl(resource);
       return new Promise((resolve, reject) => {
         const container = isMusic ? this._loadedMusics : this._loadedSounds;
-        container[file] = new Howl(
+        const existing = container.get(resource);
+        if (existing && existing.state() === 'loaded') {
+          resolve(0);
+          return;
+        }
+        if (existing && existing.state() === 'loading') {
+          existing.once('load', () => resolve(0));
+          existing.once('loaderror', (_, error) => {
+            container.delete(resource);
+            reject(describeHowlLoadError(url, error));
+          });
+          return;
+        }
+        if (existing) {
+          existing.unload();
+          container.delete(resource);
+        }
+        const howl = new Howl(
           Object.assign({}, getHowlParameters(url), {
-            src: this._getSoundUrlsFromResource(resource),
+            ...this._getSoundSourceOptions(resource),
             onload: resolve,
-            onloaderror: (soundId: number, error?: string) =>
-              reject(describeHowlLoadError(url, error)),
+            onloaderror: (soundId: number, error?: string) => {
+              container.delete(resource);
+              reject(describeHowlLoadError(url, error));
+            },
             html5: isMusic,
             xhr: {
               withCredentials:
@@ -683,6 +799,7 @@ namespace gdjs {
             volume: 0,
           })
         );
+        container.set(resource, howl);
       });
     }
 
@@ -765,7 +882,7 @@ namespace gdjs {
         howl = new Howl(
           Object.assign(
             {
-              src: this._getSoundUrlsFromResource(resource),
+              ...this._getSoundSourceOptions(resource),
               html5: isMusic,
               xhr: {
                 withCredentials:
@@ -804,7 +921,7 @@ namespace gdjs {
         new Howl(
           Object.assign(
             {
-              src: this._getSoundUrlsFromResource(resource),
+              ...this._getSoundSourceOptions(resource),
               html5: isMusic,
               xhr: {
                 withCredentials:
@@ -868,6 +985,7 @@ namespace gdjs {
      * This will also stop any running music or sounds.
      */
     unloadAll() {
+      this.clearAll();
       Howler.unload();
 
       // Clean up old sounds that still have the dead Howl instances.
@@ -1067,6 +1185,9 @@ namespace gdjs {
     }
 
     clearAll() {
+      [...this._freeSounds, ...this._freeMusics, ...Object.values(this._sounds), ...Object.values(this._musics), ...this._pausedSounds].forEach(sound => {
+        if (sound) sound.stop();
+      });
       Howler.stop();
 
       this._freeSounds.length = 0;

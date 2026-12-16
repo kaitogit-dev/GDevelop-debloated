@@ -177,6 +177,20 @@ export const openProjectFromGoogleDriveArchive = async (
       }
       const contentType = manifest[assetPath] || getMimeType(assetPath);
       const asset = await archive.getFileBlob(assetPath, contentType);
+      if (resource.kind === 'audio') {
+        let metadata = {};
+        try {
+          metadata = JSON.parse(resource.metadata || '{}') || {};
+        } catch (error) {
+          metadata = {};
+        }
+        const extension = /\.[a-z0-9]+$/i.exec(assetPath);
+        resource.metadata = JSON.stringify({
+          ...metadata,
+          extension: extension ? extension[0].toLowerCase() : metadata.extension,
+          mimeType: contentType,
+        });
+      }
       resource.file = URL.createObjectURL(asset);
     }
 

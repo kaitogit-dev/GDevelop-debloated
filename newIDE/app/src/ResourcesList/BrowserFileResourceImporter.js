@@ -6,6 +6,7 @@ import {
   type ChooseResourceOptions,
 } from './ResourceSource';
 import AlertMessage from '../UI/AlertMessage';
+import { updateResourceJsonMetadata } from './ResourceUtils';
 import { ColumnStackLayout } from '../UI/Layout';
 
 type Props = {|
@@ -58,6 +59,10 @@ const BrowserFileResourceImporter = ({
       const resource = createNewResource();
       resource.setName(file.name);
       resource.setFile(URL.createObjectURL(file));
+      updateResourceJsonMetadata(resource, {
+        extension: '.' + file.name.split('.').pop().toLowerCase(),
+        mimeType: file.type,
+      });
       return resource;
     });
     onChooseResources(resources);
